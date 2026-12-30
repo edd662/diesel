@@ -1,0 +1,132 @@
+on:
+  workflow_dispatch:
+
+name: Diag Windows vswhere + SQLite (GitHub vs Avrea)
+permissions:
+  contents: "read"
+
+env:
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+  CARGO_HTTP_MULTIPLEXING: "false"
+
+jobs:
+  diag_vswhere:
+    name: "Diag vswhere (${{ matrix.provider }})"
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - provider: github
+            runs_on: windows-2025
+          - provider: avrea
+            runs_on: avrea-windows-2025-4-vcpu
+    runs-on: ${{ matrix.runs_on }}
+    steps:
+      - name: Inspect vswhere & Visual Studio installation
+        shell: pwsh
+        run: |
+          $vsw = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          Write-Host "=== PROVIDER: ${{ matrix.provider }} ==="
+          Write-Host "vswhere exists: $(Test-Path $vsw)"
+          if (Test-Path $vsw) {
+            Write-Host "`n--- 1. STOCK DIESEL CMD: vswhere -latest -prerelease -property installationPath ---"
+            & $vsw -latest -prerelease -property installationPath
+            Write-Host "exit=$LASTEXITCODE"
+
+            Write-Host "`n--- 2. WITH -products *: vswhere -products * -latest -prerelease -property installationPath ---"
+            & $vsw -products * -latest -prerelease -property installationPath
+            Write-Host "exit=$LASTEXITCODE"
+
+            Write-Host "`n--- 3. ALL INSTANCES: vswhere -all -products * -prerelease (productId, displayName, installationPath) ---"
+            & $vsw -all -products * -prerelease -format json
+          }
+          Write-Host "`n--- 4. Search vcvars64.bat on disk ---"
+          Get-ChildItem "C:\Program Files*\Microsoft Visual Studio" -Recurse -Filter "vcvars64.bat" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+
+  test_sqlite_windows_fixed:
+    name: "Check (stable, sqlite, avrea-windows-2025-4-vcpu, -products * fix)"
+    runs-on: avrea-windows-2025-4-vcpu
+    timeout-minutes: 25
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2.8.2
+        with:
+          key: avrea-windows-2025-4-vcpu-sqlite-cargo-${{ hashFiles('**/Cargo.toml') }}
+
+      - name: Set environment variables
+        shell: bash
+        run: |
+          echo "RUSTFLAGS=-D warnings" >> $GITHUB_ENV
+          echo "RUSTDOCFLAGS=-D warnings" >> $GITHUB_ENV
+
+      - name: Install sqlite (Windows)
+        shell: bash
+        run: |
+          for attempt in 1 2 3 4; do
+            choco install sqlite -y && break
+            if [ "$attempt" -eq 4 ]; then exit 1; fi
+            sleep $((attempt * 30))
+          done
+
+      - name: Build sqlite import library (Windows) - with -products * fix
+        shell: cmd
+        run: |
+          cd /D C:\ProgramData\chocolatey\lib\SQLite\tools
+          for /f "usebackq tokens=*" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -products * -latest -prerelease -property installationPath`) do (
+            echo FOUND VS PATH: %%i
+            call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          )
+          where lib
+          lib /machine:x64 /def:sqlite3.def /out:sqlite3.lib
+
+      - name: Set variables for sqlite (Windows)
+        shell: bash
+        run: |
+          echo "C:\ProgramData\chocolatey\lib\SQLite\tools" >> $GITHUB_PATH
+          echo "SQLITE3_LIB_DIR=C:\ProgramData\chocolatey\lib\SQLite\tools" >> $GITHUB_ENV
+          echo "SQLITE_DATABASE_URL=C:\test.db" >> $GITHUB_ENV
+
+      - name: Rust version check
+        shell: bash
+        run: |
+          rustup override set stable
+          rustup component add rustfmt llvm-tools-preview
+          cargo --version
+          rustc --version
+
+      - uses: taiki-e/install-action@v2.87.13
+        with:
+          tool: cargo-llvm-cov,nextest
+
+      - name: Add Flags (stable)
+        shell: bash
+        run: |
+          echo "FLAGS=-F diesel/with-deprecated" >> $GITHUB_ENV
+
+      - name: Skip Doc tests for windows/macos
+        shell: bash
+        run: |
+          echo NO_DOC_TESTS="--no-doc-tests" >> $GITHUB_ENV
+
+      - name: Enable example schema checks on linux
+        shell: bash
+        run: |
+          echo EXAMPLE_SCHEMA_CHECKS="--no-example-schema-check" >> $GITHUB_ENV
+
+      - name: Run tests
+        shell: bash
+        env:
+          BACKEND: sqlite
+        run: |
+          cargo llvm-cov show-env --sh > "$RUNNER_TEMP/llvm-cov.env"
+          source "$RUNNER_TEMP/llvm-cov.env"
+          cargo llvm-cov clean --workspace
+          cargo xtask run-tests $BACKEND $NO_DOC_TESTS $EXAMPLE_SCHEMA_CHECKS -- --no-fail-fast $FLAGS
+          cargo llvm-cov report --codecov --output-path codecov.json --ignore-filename-regex 'xtask|doctest_setup\.rs' --failure-mode all
